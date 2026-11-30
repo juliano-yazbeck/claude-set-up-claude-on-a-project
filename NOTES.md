@@ -1,34 +1,29 @@
-# Notes
+# Notes: wiring Claude into this repo
 
-## What's in my CLAUDE.md and what I left out
+## Server: Context7
+I connected Context7 at project scope, so it's in the committed `.mcp.json`. It pulls current docs for the libraries this repo actually uses: Express 4, supertest and node:test. That matters more than it sounds. Claude's memory of Express mixes up 4 and 5, and node:test is new enough that it sometimes reaches for Jest-style APIs that don't exist. With Context7 it can check instead of guessing. It needs no API key, so there's no secret to keep out of the file.
 
-I kept it to four parts: a one-line description, the three npm commands, a short architecture section and a list of conventions. I started from `/init` and then cut about half of what it gave me.
+Two small decisions in `.mcp.json`: the version is pinned (`@upstash/context7-mcp@4.9.1`) so everyone runs the same thing and an update can't change behaviour under us, and it starts through `cmd /c npx` because I'm on Windows and plain `npx` doesn't launch from Claude Code there.
 
-The conventions are the part I care about most, because they cover the things Claude would get wrong if left to guess. The obvious one is tests. Most JS projects use Jest, so Claude reaches for it by default, but this repo uses `node:test` with supertest. The same goes for CommonJS vs ESM. I also wrote down the `require.main === module` check in `server.js`, because if someone "simplifies" that away the tests start opening a real port. I tried to phrase every rule so Claude can follow it without asking me anything ("use X, not Y").
+The permission rule allows exactly its two tools, `mcp__context7__resolve-library-id` and `mcp__context7__query-docs`. Both are read-only lookups, I checked that against the server's own tool list rather than trusting a blog post. I didn't allow the whole server with a wildcard, so if a future version adds a tool, Claude has to ask before using it.
 
-Things I left out on purpose:
-- The full list of endpoints. Claude can read `routes/` in a second, and a copy in CLAUDE.md would just go stale.
-- Setup steps like `npm install` or how to clone the repo. That's for humans and already in the README.
-- Anything from `.env`, or even what the variables mean. There's nothing secret yet, but I don't want the habit of putting config in there.
-- The course instructions themselves. That's a one-off task, not something Claude needs every session.
+## Skill: add-api-route
+The thing this repo repeats is how an endpoint gets built: store function in `db/store.js` first, the route calls it, ids go through `Number()`, errors are JSON `{ error }` with 400 for bad input and 404 for not found, tests use supertest and cover happy path, 404 and 400, and lint + tests have to pass. That's all in `.claude/skills/add-api-route/SKILL.md` as steps.
 
-## Permission rules
+For the description I named the exact kind of request with real examples ("add DELETE /users/:id", "add a PATCH route", "a new resource like /notes") and said what it's NOT for: test-only, docs, config or CLAUDE.md changes. A vague "helps with the API" would fire on half of what I ask, the exclusions are what keep it quiet the rest of the time.
 
-**Allow:** `npm test`, `npm run lint`, and read-only git (`status`, `diff`, `log`). I run these constantly and none of them can break anything, so approving them every time is just noise.
+## Command: /review-diff
+`/review-diff` checks my changes against this project's rules before I commit: store-only data access, `Number()` ids, the error format, CommonJS, no new deps or test frameworks, tests for new endpoints. Then it runs lint and tests and answers in a fixed format: verdict, numbered problems with file:line, test/lint result. It takes an optional base branch through `$ARGUMENTS` (`/review-diff main`), otherwise it looks at what's uncommitted.
 
-**Ask:** `git push` and `npm install`. Pushing is visible to other people, and installing pulls in new code from the internet. Both are fine to do, I just want to see them happen.
+It's worth a shortcut because it's the same long prompt every time and I'd skip half the checklist typing it by hand. It's read-only on purpose: its `allowed-tools` only cover git diff/status, npm test and lint, and the prompt says not to touch files.
 
-**Deny:** reading or editing `.env` (plus `cat .env`), force-pushing, and `rm -rf`.
+## Hook: lint every edited file
+It reacts rather than prevents: `PostToolUse`, matcher `Edit|Write|MultiEdit`, command `node "$CLAUDE_PROJECT_DIR/.claude/hooks/lint-edited-file.js"`. After Claude edits a `.js` file it runs ESLint on just that file. If there are errors it exits with code 2, which sends the ESLint report back to Claude so it has to fix it before carrying on.
 
-The `.env` rule turned out to matter more than I expected. While setting this up I noticed the `.gitignore` that came with the repo had three spaces in front of every line after the first. Git treats leading spaces as part of the pattern, so `.env` and `.claude/settings.local.json` weren't actually being ignored. `git status` showed `.env` as untracked. I fixed the file, but it showed me that "it's in .gitignore" isn't a guarantee. Without the deny rule, Claude could read real secrets into the conversation while debugging, then quote them in a commit, a log line or a PR description. The deny rule stops it at the source.
+PostToolUse and not PreToolUse because you can't lint code that hasn't been written yet. And lint is a real gate here (CI runs lint before tests), so catching it at the moment of the edit is much cheaper than finding out after a push. I tested the script by feeding it a file using an undefined variable: it blocked with exit 2 and the ESLint message. A clean file passes through silently.
 
-One limitation: Bash rules match by prefix, so `cat .env` is blocked but something like `head .env` or `grep x .env` isn't. The `Read` deny covers Claude's normal file reading, but it isn't airtight. If real secrets ever go in `.env`, I'd add a sandbox or a hook for this too.
-
-Force-push is denied rather than "ask" because I can't think of a case where I'd want Claude to rewrite shared history. If I need it, I'll do it myself.
-
-## Verification
-
-- `claude --version` runs and I'm signed in.
-- In a fresh session, `/memory` lists `./CLAUDE.md` as loaded.
-- `/permissions` shows the allow / ask / deny rules from `.claude/settings.json`.
-- I asked "How do I run the tests here?" and Claude answered `npm test` using Node's built-in runner, without me explaining anything.
+## Headless run
+```
+claude -p "Run the tests and the linter, then tell me in three lines whether both pass and what fails if not. Don't edit any files." --allowedTools "Bash(npm test:*)" "Bash(npm run lint:*)"
+```
+It's a health check I'd happily run with nobody watching. It's allowed only `npm test` and `npm run lint`. No Edit, no Write, no git, no other shell commands, so even if it decided to "fix" something it couldn't, and there's no way for it to push. The deny rules in `.claude/settings.json` (`.env`, force-push, `rm -rf`) still apply on top of that.
